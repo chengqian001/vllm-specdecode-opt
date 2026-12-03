@@ -1,0 +1,83 @@
+=== [0] PYTEST UNIT TESTS ===
+============================= test session starts ==============================
+platform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.6.0 -- /opt/conda/bin/python
+cachedir: .pytest_cache
+rootdir: /root
+plugins: anyio-4.12.1
+collecting ... collected 5 items
+
+test_decoupled_av_cost_model.py::test_build_1d_cost_table_step_below_and_smooth_above_cudagraph_limit PASSED [ 20%]
+test_decoupled_av_cost_model.py::test_decoupled_cost_tables_context_interpolation_and_clamping PASSED [ 40%]
+test_decoupled_av_cost_model.py::test_decoupled_cost_tables_degenerate_equal_ctx_anchors PASSED [ 60%]
+test_decoupled_av_cost_model.py::test_legacy_build_cost_tables_backward_compatible PASSED [ 80%]
+test_decoupled_av_cost_model.py::test_step_timing_sample_default_context_len_backward_compatible PASSED [100%]
+
+=============================== warnings summary ===============================
+../opt/conda/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /opt/conda/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 5 passed, 14 warnings in 8.62s ========================
+[off] server ready 2026-12-02 13:26:07
+[off] warmup done 2026-12-02 13:26:18
+[off_gsm8k_c16] rc=0 2026-12-02 13:26:51
+[off_gsm8k_c64] rc=0 2026-12-02 13:27:16
+[off_arena_c64] rc=0 2026-12-02 13:27:38
+[off_mixed_c16] rc=0 2026-12-02 13:28:17
+[off_long4k_c16] rc=0 2026-12-02 13:28:45
+[orig_av] server ready 2026-12-02 13:30:01
+[orig_av] warmup done 2026-12-02 13:30:13
+[orig_gsm8k_c16] rc=0 2026-12-02 13:30:46
+[orig_gsm8k_c64] rc=0 2026-12-02 13:31:10
+[orig_arena_c64] rc=0 2026-12-02 13:31:30
+[orig_mixed_c16] rc=0 2026-12-02 13:32:08
+[orig_long4k_c16] rc=0 2026-12-02 13:32:34
+[our_av] server ready 2026-12-02 13:34:10
+(EngineCore pid=29750) INFO 12-02 13:34:05 [adaptive_verification.py:426] Decoupled AV cost model ready (ctx_pure=16, ctx_low=256, ctx_high=4088, min_trim_gain=0.015) | draft_low={1: 5.18, 16: 5.54, 64: 9.82} draft_high={1: 5.55, 16: 7.37, 64: 19.43} | attn_kv_low={1: 0.52, 16: 0.72, 64: 2.89} attn_kv_high={1: 5.09, 16: 11.47, 64: 45.67} | pure_verify={16: 9.51, 64: 11.38, 128: 20.1, 256: 29.79, 512: 48.1}
+[our_av] warmup done 2026-12-02 13:34:23
+[our_gsm8k_c16] rc=0 2026-12-02 13:34:55
+[our_gsm8k_c64] rc=0 2026-12-02 13:35:19
+[our_arena_c64] rc=0 2026-12-02 13:35:39
+[our_mixed_c16] rc=0 2026-12-02 13:36:17
+[our_long4k_c16] rc=0 2026-12-02 13:36:43
+[our_g0] server ready 2026-12-02 13:38:19
+(EngineCore pid=32093) INFO 12-02 13:38:14 [adaptive_verification.py:426] Decoupled AV cost model ready (ctx_pure=16, ctx_low=256, ctx_high=4088, min_trim_gain=0.000) | draft_low={1: 5.18, 16: 5.54, 64: 9.8} draft_high={1: 5.55, 16: 7.36, 64: 19.45} | attn_kv_low={1: 0.47, 16: 0.72, 64: 2.87} attn_kv_high={1: 5.1, 16: 11.47, 64: 45.72} | pure_verify={16: 9.51, 64: 11.32, 128: 20.2, 256: 29.54, 512: 48.08}
+[our_g0] warmup done 2026-12-02 13:38:31
+[ourg0_gsm8k_c16] rc=0 2026-12-02 13:39:05
+[ourg0_gsm8k_c64] rc=0 2026-12-02 13:39:28
+
+================ FINAL WARMED-UP BENCHMARK MATRIX ================
+
+--- GSM8K c=16 (~200t, high-acc) ---
+ARM                 THR(tok/s)   vs orig    vs off  TTFT(ms)  TPOT(ms)   ITL(ms)   DRAFTED  ACC_RATE
+off (K=7)              2387.47    -0.44%    +0.00%     97.20     6.107     24.50     87598    44.48%
+orig_AV (v0.32)        2398.09    +0.00%    +0.44%     89.54     6.196     23.12     94276    40.27%
+OUR_2D (g=0)           2370.52    -1.15%    -0.71%     88.15     6.258     22.60     97447    38.52%
+OUR_2D (g=1.5%)        2443.07    +1.88%    +2.33%     88.73     6.062     22.20     96082    39.25%
+
+--- GSM8K c=64 (~200t, high-acc) ---
+ARM                 THR(tok/s)   vs orig    vs off  TTFT(ms)  TPOT(ms)   ITL(ms)   DRAFTED  ACC_RATE
+off (K=7)              3717.69   -13.42%    +0.00%    247.44    14.833     58.89     88515    43.88%
+orig_AV (v0.32)        4293.94    +0.00%   +15.50%    205.60    12.838     49.48     91224    42.09%
+OUR_2D (g=0)           4370.35    +1.78%   +17.56%    208.97    12.627     47.89     92729    41.13%
+OUR_2D (g=1.5%)        4282.80    -0.26%   +15.20%    225.58    12.775     48.77     92120    41.55%
+
+--- Arena-Hard c=64 (~27% acc) ---
+ARM                 THR(tok/s)   vs orig    vs off  TTFT(ms)  TPOT(ms)   ITL(ms)   DRAFTED  ACC_RATE
+off (K=7)              2302.20   -18.51%    +0.00%    507.78    20.892     59.06     62447    26.85%
+orig_AV (v0.32)        2825.31    +0.00%   +22.72%    543.73    16.555     45.08     64855    25.26%
+OUR_2D (g=1.5%)        2803.21    -0.78%   +21.76%    507.55    16.753     44.99     65765    24.68%
+
+--- Mixed Short+Long c=16 ---
+ARM                 THR(tok/s)   vs orig    vs off  TTFT(ms)  TPOT(ms)   ITL(ms)   DRAFTED  ACC_RATE
+off (K=7)               923.60    -4.54%    +0.00%    499.31    14.219     41.36     58842    28.05%
+orig_AV (v0.32)         967.54    +0.00%    +4.76%    484.79    13.579     36.11     64442    24.33%
+OUR_2D (g=1.5%)         962.81    -0.49%    +4.25%    484.69    13.639     36.67     63721    24.76%
+
+--- Long4K_v2 c=16 (~3000t) ---
+ARM                 THR(tok/s)   vs orig    vs off  TTFT(ms)  TPOT(ms)   ITL(ms)   DRAFTED  ACC_RATE
+off (K=7)               896.31    -8.78%    +0.00%    218.03    15.407     33.77     45213    17.42%
+orig_AV (v0.32)         982.63    +0.00%    +9.63%    239.00    13.666     28.85     46956    16.24%
+OUR_2D (g=1.5%)         991.93    +0.95%   +10.67%    250.03    13.587     29.07     46333    16.67%
+FINAL_VALIDATION_DONE 2026-12-02 13:39:28

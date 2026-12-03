@@ -1,0 +1,524 @@
+diff -ruN a/vllm/v1/worker/gpu/async_utils.py b/vllm/v1/worker/gpu/async_utils.py
+--- a/vllm/v1/worker/gpu/async_utils.py	2026-12-02 12:18:12.777549353 +0000
++++ b/vllm/v1/worker/gpu/async_utils.py	1970-01-01 00:00:00.000000000 +0000
+@@ -31,6 +31,7 @@
+     num_target_tokens: int
+     num_reqs: int
+     full_cudagraph: bool
++    context_len: int = 0
+ 
+ 
+ def _timing_event() -> torch.cuda.Event:
+@@ -55,8 +56,8 @@
+     def __init__(self):
+         self._collecting = False
+         self._step: StepTimingEvents | None = None
+-        self._batch = (False, 0, 0)
+-        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
++        self._batch = (False, 0, 0, 0)
++        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int, int]]] = []
+ 
+     @contextlib.contextmanager
+     def collect(self) -> Iterator[list[StepTimingSample]]:
+@@ -83,13 +84,29 @@
+                 num_target_tokens,
+                 num_reqs,
+                 full_cudagraph,
++                context_len,
+             )
+-            for events, (full_cudagraph, num_target_tokens, num_reqs) in timed
++            for events, (
++                full_cudagraph,
++                num_target_tokens,
++                num_reqs,
++                context_len,
++            ) in timed
+         )
+ 
+-    def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
++    def record_batch(
++        self,
++        input_batch: "InputBatch",
++        full_cudagraph: bool,
++        context_len: int = 0,
++    ) -> None:
+         """Costs from different execution modes must not share a cost curve."""
+-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
++        self._batch = (
++            full_cudagraph,
++            input_batch.num_tokens,
++            input_batch.num_reqs,
++            context_len,
++        )
+ 
+     def forward_start(self) -> None:
+         if self._collecting:
+diff -ruN a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py	2026-12-02 12:18:12.781549279 +0000
++++ b/vllm/v1/worker/gpu/model_runner.py	1970-01-01 00:00:00.000000000 +0000
+@@ -1894,7 +1894,11 @@
+                 block_tables,
+                 slot_mappings,
+                 cg_mode=batch_desc.cg_mode,
+-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                for_capture=(
++                    dummy_run
++                    and batch_desc.cg_mode == CUDAGraphMode.FULL
++                    and not context_len
++                ),
+             )
+         elif not (dummy_run and skip_attn_for_dummy_run):
+             assert slot_mappings is not None
+@@ -1922,7 +1926,11 @@
+                 # FULL replay reads capture-time metadata buffers. Re-stage them
+                 # from the zeroed dummy block tables instead of retaining state
+                 # indices from the previous real batch.
+-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                for_capture=(
++                    dummy_run
++                    and batch_desc.cg_mode == CUDAGraphMode.FULL
++                    and not context_len
++                ),
+             )
+ 
+         input_ids = input_batch.input_ids
+@@ -1990,7 +1998,9 @@
+         )
+ 
+         self.step_timing.record_batch(
+-            input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
++            input_batch,
++            batch_desc.cg_mode == CUDAGraphMode.FULL,
++            context_len=context_len,
+         )
+         self.step_timing.forward_start()
+ 
+diff -ruN a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
+--- a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py	2026-12-02 12:18:12.785549205 +0000
++++ b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py	1970-01-01 00:00:00.000000000 +0000
+@@ -4,6 +4,8 @@
+ 
+ from collections import defaultdict
+ from collections.abc import Iterable, Iterator
++from dataclasses import dataclass
++import os
+ from typing import TYPE_CHECKING
+ 
+ import numpy as np
+@@ -25,6 +27,9 @@
+ 
+ logger = init_logger(__name__)
+ _PROFILE_REPLAYS = 5
++_PURE_TOKEN_PROFILE_CTX = 16
++_SHORT_PROFILE_CTX = 256
++_DEFAULT_MIN_TRIM_GAIN = 0.015
+ 
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+@@ -77,6 +82,35 @@
+ )
+ 
+ 
++def _build_1d_cost_table(
++    limit: int, curve: list[tuple[int, float]], cudagraph_limit: int = 0
++) -> np.ndarray:
++    xs, ys = np.asarray(curve, dtype=np.float64).T
++    ys = np.maximum.accumulate(ys)
++    values = np.arange(limit + 1)
++    # Execution pads to the next captured size, so cost is a step
++    # function of the padded size: smooth interpolation would invent
++    # marginal per-token costs that don't exist within a pad bucket.
++    idx = np.searchsorted(xs, values, side="left")
++    result = ys[np.minimum(idx, len(xs) - 1)]
++    # Past the capture limit nothing pads, so cost really is continuous in
++    # size; snapping to the next profiled point overestimates badly when
++    # the profiled points are far apart. Interpolate only between points
++    # that are themselves past the limit: crossing the limit loses
++    # cudagraphs entirely, which is a genuine discontinuity, so the first
++    # point above it must not be blended with the last one below.
++    if cudagraph_limit:
++        smooth = values > cudagraph_limit
++        above = xs > cudagraph_limit
++        if smooth.any() and above.any():
++            result[smooth] = np.interp(values[smooth], xs[above], ys[above])
++    if len(xs) > 1:
++        after = values > xs[-1]
++        slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
++        result[after] = ys[-1] + slope * (values[after] - xs[-1])
++    return result
++
++
+ def build_cost_tables_from_curves(
+     draft_curve: list[tuple[int, float]],
+     verify_curve: list[tuple[int, float]],
+@@ -96,36 +130,63 @@
+             function. Above it there is no padding, so cost is continuous.
+ 
+     """
++    draft_table = np.maximum(
++        _build_1d_cost_table(max_num_reqs, draft_curve, cudagraph_limit), 0.0
++    )
++    verify_table = np.maximum(
++        _build_1d_cost_table(max_batch_tokens, verify_curve, cudagraph_limit), 1e-6
++    )
++    return draft_table, verify_table
+ 
+-    def build_table(limit: int, curve: list[tuple[int, float]]) -> np.ndarray:
+-        xs, ys = np.asarray(curve, dtype=np.float64).T
+-        ys = np.maximum.accumulate(ys)
+-        values = np.arange(limit + 1)
+-        # Execution pads to the next captured size, so cost is a step
+-        # function of the padded size: smooth interpolation would invent
+-        # marginal per-token costs that don't exist within a pad bucket.
+-        idx = np.searchsorted(xs, values, side="left")
+-        result = ys[np.minimum(idx, len(xs) - 1)]
+-        # Past the capture limit nothing pads, so cost really is continuous in
+-        # size; snapping to the next profiled point overestimates badly when
+-        # the profiled points are far apart. Interpolate only between points
+-        # that are themselves past the limit: crossing the limit loses
+-        # cudagraphs entirely, which is a genuine discontinuity, so the first
+-        # point above it must not be blended with the last one below.
+-        if cudagraph_limit:
+-            smooth = values > cudagraph_limit
+-            above = xs > cudagraph_limit
+-            if smooth.any() and above.any():
+-                result[smooth] = np.interp(values[smooth], xs[above], ys[above])
+-        if len(xs) > 1:
+-            after = values > xs[-1]
+-            slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
+-            result[after] = ys[-1] + slope * (values[after] - xs[-1])
+-        return result
+ 
+-    draft_table = np.maximum(build_table(max_num_reqs, draft_curve), 0.0)
+-    verify_table = np.maximum(build_table(max_batch_tokens, verify_curve), 1e-6)
+-    return draft_table, verify_table
++@dataclass(frozen=True)
++class DecoupledCostTables:
++    """Context-aware cost model decoupling fixed (B, L) KV/draft cost from T.
++
++    A verification step with B requests, mean KV context L, and T total tokens
++    pays:
++        step_cost(B, L, T) = draft(B, L) + attn_kv(B, L) + pure_verify(T)
++    where draft(B, L) and attn_kv(B, L) stay invariant when trimming draft
++    tokens b (since B and L are unchanged), while pure_verify(T) captures only
++    weight-load + GEMM + CUDA graph bucket cost as a function of total tokens T.
++    """
++
++    ctx_low: int
++    ctx_high: int
++    pure_verify: np.ndarray
++    draft_low: np.ndarray
++    draft_high: np.ndarray
++    attn_kv_low: np.ndarray
++    attn_kv_high: np.ndarray
++
++    def step_costs(
++        self,
++        num_reqs: int,
++        mean_ctx: float,
++        num_non_draft_tokens: int,
++        max_draft_budget: int,
++    ) -> np.ndarray:
++        if self.ctx_high > self.ctx_low:
++            alpha = float(
++                np.clip(
++                    (mean_ctx - self.ctx_low) / (self.ctx_high - self.ctx_low),
++                    0.0,
++                    1.0,
++                )
++            )
++        else:
++            alpha = 0.0
++        b_idx = min(num_reqs, len(self.draft_low) - 1)
++        draft_ms = (1.0 - alpha) * self.draft_low[b_idx] + alpha * self.draft_high[
++            b_idx
++        ]
++        attn_kv_ms = (1.0 - alpha) * self.attn_kv_low[
++            b_idx
++        ] + alpha * self.attn_kv_high[b_idx]
++        verify_tok_ms = self.pure_verify[
++            num_non_draft_tokens : num_non_draft_tokens + max_draft_budget + 1
++        ]
++        return np.maximum(draft_ms + attn_kv_ms + verify_tok_ms, 1e-6)
+ 
+ 
+ class AdaptiveVerificationManager:
+@@ -148,6 +209,11 @@
+         self._max_total_logits = max_total_logits
+         self.query_start_loc = query_start_loc
+         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
++        self.decoupled_cost_tables: DecoupledCostTables | None = None
++        self._profile_ctxs: tuple[int, int, int] | None = None
++        self._min_trim_gain: float = float(
++            os.getenv("VLLM_AV_MIN_TRIM_GAIN", str(_DEFAULT_MIN_TRIM_GAIN))
++        )
+         # Largest cudagraph-captured token count; above it nothing pads.
+         self._cudagraph_limit = 0
+         self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
+@@ -186,11 +252,26 @@
+         self._confidence_probs[req_idx].fill_(1.0)
+ 
+     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
+-        """Dummy-run kwargs whose step timings seed the cost tables.
++        """Dummy-run kwargs whose step timings seed the decoupled 2D cost model.
+ 
+-        Run these inside StepTimingCollector.collect(), then hand the block's
+-        timings to set_initial_cost_curves."""
++        1. Pure token compute sweep at minimal KV context (16 tok) over all
++           capture + tail sizes -> isolates weight/GEMM/graph-bucket cost V_tok(T).
++        2. Short & long context sweeps over request-count capture sizes
++           (<= max_num_reqs) -> isolates draft(B, L) and KV-attention cost V_kv(B, L).
++        """
+         max_num_tokens = self.req_states.max_num_batched_tokens
++        max_num_reqs = self.req_states.max_num_reqs
++        max_query_len = self.num_speculative_steps + self.num_bonus_tokens
++        max_profile_ctx = max(16, self.req_states.max_model_len - max_query_len)
++
++        ctx_pure = min(_PURE_TOKEN_PROFILE_CTX, max_profile_ctx)
++        ctx_low = min(_SHORT_PROFILE_CTX, max_profile_ctx)
++        ctx_high = min(
++            envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN, max_profile_ctx
++        )
++        ctx_high = max(ctx_high, ctx_low)
++        self._profile_ctxs = (ctx_pure, ctx_low, ctx_high)
++
+         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+         # Also profile beyond the capture limit: real steps run there
+         # (piecewise/eager) and linear extrapolation badly underestimates
+@@ -202,13 +283,32 @@
+                 size = min(size * 2, max_num_tokens)
+                 tail_sizes.add(size)
+             tail_sizes -= set(capture_sizes)
++
++        # Pass 1: pure token curve across full token range at minimal KV context.
+         for num_tokens in capture_sizes + sorted(tail_sizes):
+             for _ in range(_PROFILE_REPLAYS):
+                 yield {
+                     "num_tokens": num_tokens,
+-                    "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
++                    "context_len": ctx_pure,
+                 }
+ 
++        # Pass 2 & 3: request-count curves at short and long context anchors.
++        req_sizes = [s for s in capture_sizes if s <= max_num_reqs]
++        if not req_sizes and capture_sizes:
++            req_sizes = [capture_sizes[0]]
++        ctx_anchors = []
++        if ctx_low != ctx_pure:
++            ctx_anchors.append(ctx_low)
++        if ctx_high != ctx_low and ctx_high != ctx_pure:
++            ctx_anchors.append(ctx_high)
++        for ctx_len in ctx_anchors:
++            for num_tokens in req_sizes:
++                for _ in range(_PROFILE_REPLAYS):
++                    yield {
++                        "num_tokens": num_tokens,
++                        "context_len": ctx_len,
++                    }
++
+     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
+         def median_curve(
+             points: Iterable[tuple[int, float]],
+@@ -218,10 +318,129 @@
+                 grouped[key].append(value)
+             return [(k, float(np.median(v))) for k, v in sorted(grouped.items())]
+ 
+-        # Draft curve: eager-target steps inflate drafter timings (the CPU is
+-        # still launching kernels, opening gaps between the drafter's events),
+-        # and request counts — unlike token counts — collide across execution
+-        # modes, so only graph-replay samples may price the draft curve.
++        if self._profile_ctxs is not None:
++            ctx_pure, ctx_low, ctx_high = self._profile_ctxs
++            pure_samples = [s for s in samples if s.context_len == ctx_pure]
++            low_samples = (
++                [s for s in samples if s.context_len == ctx_low]
++                if ctx_low != ctx_pure
++                else pure_samples
++            )
++            high_samples = (
++                [s for s in samples if s.context_len == ctx_high]
++                if ctx_high != ctx_low
++                else low_samples
++            )
++            if pure_samples and low_samples and high_samples:
++                pure_verify_curve = median_curve(
++                    (s.num_target_tokens, s.forward_ms) for s in pure_samples
++                )
++                draft_low_curve = median_curve(
++                    (s.num_reqs, s.drafter_ms)
++                    for s in low_samples
++                    if s.full_cudagraph and s.num_target_tokens == s.num_reqs
++                ) or median_curve(
++                    (s.num_reqs, s.drafter_ms) for s in low_samples if s.full_cudagraph
++                )
++                v1_low_curve = median_curve(
++                    (s.num_reqs, s.forward_ms)
++                    for s in low_samples
++                    if s.full_cudagraph and s.num_target_tokens == s.num_reqs
++                )
++                draft_high_curve = median_curve(
++                    (s.num_reqs, s.drafter_ms)
++                    for s in high_samples
++                    if s.full_cudagraph and s.num_target_tokens == s.num_reqs
++                ) or median_curve(
++                    (s.num_reqs, s.drafter_ms)
++                    for s in high_samples
++                    if s.full_cudagraph
++                )
++                v1_high_curve = median_curve(
++                    (s.num_reqs, s.forward_ms)
++                    for s in high_samples
++                    if s.full_cudagraph and s.num_target_tokens == s.num_reqs
++                )
++                payload = get_tp_group().broadcast_object(
++                    (
++                        ctx_low,
++                        ctx_high,
++                        pure_verify_curve,
++                        draft_low_curve,
++                        v1_low_curve,
++                        draft_high_curve,
++                        v1_high_curve,
++                    ),
++                    src=0,
++                )
++                (
++                    ctx_low,
++                    ctx_high,
++                    pure_verify_curve,
++                    draft_low_curve,
++                    v1_low_curve,
++                    draft_high_curve,
++                    v1_high_curve,
++                ) = payload
++                if (
++                    pure_verify_curve
++                    and draft_low_curve
++                    and v1_low_curve
++                    and draft_high_curve
++                    and v1_high_curve
++                ):
++                    max_reqs = self.req_states.max_num_reqs
++                    max_toks = self.req_states.max_num_batched_tokens
++                    cg_lim = self._cudagraph_limit
++                    pure_verify = np.maximum(
++                        _build_1d_cost_table(max_toks, pure_verify_curve, cg_lim),
++                        1e-6,
++                    )
++                    draft_low = np.maximum(
++                        _build_1d_cost_table(max_reqs, draft_low_curve, cg_lim), 0.0
++                    )
++                    draft_high = np.maximum(
++                        _build_1d_cost_table(max_reqs, draft_high_curve, cg_lim), 0.0
++                    )
++                    v1_low = np.maximum(
++                        _build_1d_cost_table(max_reqs, v1_low_curve, cg_lim), 1e-6
++                    )
++                    v1_high = np.maximum(
++                        _build_1d_cost_table(max_reqs, v1_high_curve, cg_lim), 1e-6
++                    )
++                    pure_reqs = pure_verify[: max_reqs + 1]
++                    attn_kv_low = np.maximum(v1_low - pure_reqs, 0.0)
++                    attn_kv_high = np.maximum(v1_high - pure_reqs, 0.0)
++                    self.decoupled_cost_tables = DecoupledCostTables(
++                        ctx_low=ctx_low,
++                        ctx_high=ctx_high,
++                        pure_verify=pure_verify,
++                        draft_low=draft_low,
++                        draft_high=draft_high,
++                        attn_kv_low=attn_kv_low,
++                        attn_kv_high=attn_kv_high,
++                    )
++                    self.cost_tables = (draft_low, pure_verify)
++                    sample_b = [b for b in (1, 16, 64) if b <= max_reqs]
++                    sample_t = [t for t in (16, 64, 128, 256, 512) if t <= max_toks]
++                    logger.info(
++                        "Decoupled AV cost model ready (ctx_pure=%d, ctx_low=%d, "
++                        "ctx_high=%d, min_trim_gain=%.3f) | draft_low=%s "
++                        "draft_high=%s | attn_kv_low=%s attn_kv_high=%s | "
++                        "pure_verify=%s",
++                        ctx_pure,
++                        ctx_low,
++                        ctx_high,
++                        self._min_trim_gain,
++                        {b: round(float(draft_low[b]), 2) for b in sample_b},
++                        {b: round(float(draft_high[b]), 2) for b in sample_b},
++                        {b: round(float(attn_kv_low[b]), 2) for b in sample_b},
++                        {b: round(float(attn_kv_high[b]), 2) for b in sample_b},
++                        {t: round(float(pure_verify[t]), 2) for t in sample_t},
++                    )
++                    return
++
++        # Fallback: legacy single-curve cost model.
+         draft_curve = median_curve(
+             (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+         )
+@@ -317,7 +536,6 @@
+             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
+         )
+         scores = scores[:max_draft_budget]
+-        draft_cost_ms, verify_cost_ms = self.cost_tables
+         num_sampling_requests = np.count_nonzero(
+             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
+             >= self.req_states.prefill_len.np[slots]
+@@ -325,14 +543,33 @@
+         num_tokens_to_estimated_accepted_tokens = np.concatenate(
+             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
+         )
+-        costs = (
+-            draft_cost_ms[len(req_ids)]
+-            + verify_cost_ms[
+-                num_non_draft_tokens_total : num_non_draft_tokens_total
+-                + max_draft_budget
+-                + 1
+-            ]
+-        )
++        if self.decoupled_cost_tables is not None:
++            mean_ctx = (
++                float(
++                    np.mean(
++                        self.req_states.num_computed_tokens_np[slots]
++                        + num_non_draft_tokens
++                    )
++                )
++                if num_reqs > 0
++                else 0.0
++            )
++            costs = self.decoupled_cost_tables.step_costs(
++                num_reqs=num_reqs,
++                mean_ctx=mean_ctx,
++                num_non_draft_tokens=num_non_draft_tokens_total,
++                max_draft_budget=max_draft_budget,
++            )
++        else:
++            draft_cost_ms, verify_cost_ms = self.cost_tables
++            costs = (
++                draft_cost_ms[len(req_ids)]
++                + verify_cost_ms[
++                    num_non_draft_tokens_total : num_non_draft_tokens_total
++                    + max_draft_budget
++                    + 1
++                ]
++            )
+         num_drafts_per_req = {
+             req_id: int(num_drafts)
+             for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
+@@ -341,7 +578,17 @@
+             req_id: int(num_tokens)
+             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
+         }
+-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
++        throughputs = num_tokens_to_estimated_accepted_tokens / costs
++        best_budget = int(np.argmax(throughputs))
++        if (
++            self.decoupled_cost_tables is not None
++            and best_budget < max_draft_budget
++            and throughputs[max_draft_budget] > 0.0
++        ):
++            rel_gain = throughputs[best_budget] / throughputs[max_draft_budget] - 1.0
++            if rel_gain < self._min_trim_gain:
++                best_budget = max_draft_budget
++        draft_budget = best_budget
+         self._batch_budget = (
+             num_drafts_per_req,
+             num_non_draft_tokens_per_req,

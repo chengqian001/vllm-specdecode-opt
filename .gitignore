@@ -1,0 +1,12 @@
+# Raw downloaded datasets (contain nested .git repos; reproducible via README ModelScope commands)
+scripts/datasets_src/
+
+# Private interview preparation notes (kept locally only)
+面试*.md
+
+# Deprecated & temporary files
+*.deprecated
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
